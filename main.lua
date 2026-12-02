@@ -1,952 +1,1321 @@
--- HARUMAVAPE MAIN v2 (Vape V4 스타일 + 테마 커스텀 + 프로필)
+--[[ HARUMAVAPE v4.3 ]]
+
+local VERSION = "v4.3"
+
 local Players = game:GetService("Players")
-local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
 local HttpService = game:GetService("HttpService")
 
 local player = Players.LocalPlayer
-local playerGui = player:WaitForChild("PlayerGui")
 
-if not isfolder("harumavape") then makefolder("harumavape") end
-if not isfolder("harumavape/profiles") then makefolder("harumavape/profiles") end
+-- 재실행 시 이전 GUI 제거 (외부 이벤트 연결은 Destroying에서 해제됨)
+pcall(function()
+    local old = game:GetService("CoreGui"):FindFirstChild("HARUMAVAPE")
+    if old then old:Destroy() end
+end)
+pcall(function()
+    local pg = player:FindFirstChild("PlayerGui")
+    local old = pg and pg:FindFirstChild("HARUMAVAPE")
+    if old then old:Destroy() end
+end)
 
--- 테마 (Vape V4 색감)
-local THEME = {
-	Background = Color3.fromRGB(24, 25, 26),
-	Sidebar   = Color3.fromRGB(19, 20, 21),
-	Section   = Color3.fromRGB(35, 36, 38),
-	Module    = Color3.fromRGB(30, 31, 33),
-	ModuleOn  = Color3.fromRGB(236, 80, 154),
-	Accent    = Color3.fromRGB(236, 80, 154),
-	Text      = Color3.fromRGB(240, 240, 240),
-	TextDim   = Color3.fromRGB(140, 140, 145),
-	Hover     = Color3.fromRGB(45, 46, 50),
-	Divider   = Color3.fromRGB(50, 50, 55),
+-- 외부 시그널 연결 관리 (GUI 내부 연결은 인스턴스 파괴 시 자동 해제)
+local conns = {}
+local function bind(signal, fn)
+    local c = signal:Connect(fn)
+    table.insert(conns, c)
+    return c
+end
+
+local function addCorner(parent, radius)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, radius)
+    c.Parent = parent
+    return c
+end
+
+local COLOR = {
+    Background = Color3.fromRGB(13,13,15),
+    Sidebar = Color3.fromRGB(9,9,11),
+    Section = Color3.fromRGB(17,17,19),
+    Hover = Color3.fromRGB(24,24,27),
+    ModuleOn = Color3.fromRGB(236,80,154),
+    Text = Color3.fromRGB(235,235,235),
+    TextDim = Color3.fromRGB(110,110,115),
 }
 
--- 모듈 상태 + 색 업데이터 등록소
 local states = {}
-local colorUpdaters = {}
-local themedObjects = {}
-local refreshAllColors
+local moduleButtons = {}   -- [modName] = {row, ...}
+local openCols = {}
+local colData = {}         -- [catName] = {frame, rows, scroll}
+local catFolded = {}
+local catChevrons = {}
+local catRows = {}
+local searchColumn = nil
+local searchCountLabel = nil
+local searchRows = {}
+local searchBuilt = false
+local currentScale = 1
+local scaleMode = "auto"
+local cameraConn = nil
+local fsOK = false
 
-local function trackTheme(obj, key, prop)
-	prop = prop or "BackgroundColor3"
-	table.insert(themedObjects, {obj = obj, key = key, prop = prop})
+local CATEGORIES = {
+    {name = "combat", icon = "⚔", modules = {"AutoClicker","KillAura","AimAssist","SmartAim","GuaranteedShoot","Reach","Hitbox","LegitAntiHit","DamageBoost"}},
+    {name = "blatant", icon = "☠", modules = {"Nuker","FastPlace","ShopTierBypass","PhaseMine","FireballClutch","AutoClutch","CannonBreaker"}},
+    {name = "render", icon = "👁", modules = {"ESP","TargetHUD","KitRender","Minimap","BdScanner","MiningHighlight","CrosshairCustomizer","FontChanger","OutlineColor"}},
+    {name = "bed", icon = "🛏", modules = {"AutoPatch","AutoBedProtect","BridgeAssist"}},
+    {name = "utility", icon = "🔧", modules = {"BackTrackAlert","PearlAlert","AutoTool","AutoSeal","StaffDetector","PurchaseTracker","SafeFall","Clipper","StreamProof"}},
+    {name = "performance", icon = "⚡", modules = {"FPSBooster","AntiGhostHit","Panic","DebugPanel"}},
+}
+
+for i, cat in ipairs(CATEGORIES) do
+    cat.order = i
 end
 
-refreshAllColors = function()
-	for _, t in ipairs(themedObjects) do
-		pcall(function()
-			t.obj[t.prop] = THEME[t.key]
-		end)
-	end
-	for _, fns in pairs(colorUpdaters) do
-		for _, fn in ipairs(fns) do
-			pcall(fn)
-		end
-	end
+local VALID_MODULES = {}
+for _, cat in ipairs(CATEGORIES) do
+    for _, m in ipairs(cat.modules) do
+        VALID_MODULES[m] = true
+    end
 end
 
--- 프로필 저장
-local function saveProfile(name)
-	local theme = {}
-	for k, col in pairs(THEME) do
-		theme[k] = {col.R, col.G, col.B}
-	end
-	local data = {states = states, theme = theme}
-	writefile("harumavape/profiles/"..name..".json", HttpService:JSONEncode(data))
+-- ================== 파일 함수 (검증 + 에러 반환) ==================
+
+local function ensureFolders()
+    fsOK = false
+    local ok = pcall(function()
+        if not isfolder("harumavape") then makefolder("harumavape") end
+        if not isfolder("harumavape/profiles") then makefolder("harumavape/profiles") end
+        fsOK = isfolder("harumavape") and isfolder("harumavape/profiles")
+    end)
+    return ok and fsOK
 end
 
--- 프로필 불러오기
-local function loadProfile(name)
-	local path = "harumavape/profiles/"..name..".json"
-	if not isfile(path) then return false end
-	local ok, data = pcall(function()
-		return HttpService:JSONDecode(readfile(path))
-	end)
-	if not ok then return false end
-	if data.states then
-		for k, v in pairs(data.states) do states[k] = v end
-	end
-	if data.theme then
-		for k, rgb in pairs(data.theme) do
-			if THEME[k] then
-				THEME[k] = Color3.new(rgb[1], rgb[2], rgb[3])
-			end
-		end
-	end
-	refreshAllColors()
-	return true
-end
-
--- 프로필 목록
-local function listProfiles()
-	if not isfolder("harumavape/profiles") then return {} end
-	local out = {}
-	for _, path in listfiles("harumavape/profiles") do
-		local name = path:match("profiles[/\\](.+)%.json$")
-		if name and name ~= "_autosave" then
-			table.insert(out, name)
-		end
-	end
-	return out
-end
-
--- 프로필 삭제
-local function deleteProfile(name)
-	local path = "harumavape/profiles/"..name..".json"
-	if isfile(path) then
-		if delfile then delfile(path) else writefile(path, "") end
-		return true
-	end
-	return false
-end
-
--- 자동 저장 (모듈 토글할 때마다)
 local function autoSave()
-	local theme = {}
-	for k, col in pairs(THEME) do
-		theme[k] = {col.R, col.G, col.B}
-	end
-	local data = {states = states, theme = theme}
-	writefile("harumavape/profiles/_autosave.json", HttpService:JSONEncode(data))
+    if not fsOK then return false, "파일 시스템 사용 불가" end
+    local ok, err = pcall(function()
+        local data = {}
+        for n, on in pairs(states) do
+            if type(on) == "boolean" then
+                data[n] = on
+            end
+        end
+        writefile("harumavape/profiles/_autosave.json", HttpService:JSONEncode(data))
+    end)
+    if not ok then
+        warn("[HARUMAVAPE] 자동저장 실패: " .. tostring(err))
+    end
+    return ok, err
 end
 
--- 자동 복구 (시작할 때)
 local function autoLoad()
-	local path = "harumavape/profiles/_autosave.json"
-	if not isfile(path) then return end
-	local ok, data = pcall(function()
-		return HttpService:JSONDecode(readfile(path))
-	end)
-	if not ok then return end
-	if data.states then
-		for k, v in pairs(data.states) do states[k] = v end
-	end
-	if data.theme then
-		for k, rgb in pairs(data.theme) do
-			if THEME[k] then
-				THEME[k] = Color3.new(rgb[1], rgb[2], rgb[3])
-			end
-		end
-	end
+    pcall(function()
+        if isfile("harumavape/profiles/_autosave.json") then
+            local data = HttpService:JSONDecode(readfile("harumavape/profiles/_autosave.json"))
+            if type(data) ~= "table" then return end
+            for n, v in pairs(data) do
+                if VALID_MODULES[n] and type(v) == "boolean" then
+                    states[n] = v
+                end
+            end
+        end
+    end)
 end
 
--- 테마 따로 저장/복구
-local function saveTheme()
-	local t = {}
-	for k, col in pairs(THEME) do
-		t[k] = {col.R, col.G, col.B}
-	end
-	writefile("harumavape/theme.json", HttpService:JSONEncode(t))
+local function getProfileNames()
+    local names = {}
+    local ok = pcall(function()
+        for _, f in ipairs(listfiles("harumavape/profiles")) do
+            local n = f:match("profiles[/\\](.+)%.json$")
+            if n and n ~= "_autosave" then
+                table.insert(names, n)
+            end
+        end
+    end)
+    table.sort(names)
+    return ok, names
 end
 
-local function loadTheme()
-	local path = "harumavape/theme.json"
-	if not isfile(path) then return end
-	local ok, data = pcall(function()
-		return HttpService:JSONDecode(readfile(path))
-	end)
-	if not ok then return end
-	for k, rgb in pairs(data) do
-		if THEME[k] then
-			THEME[k] = Color3.new(rgb[1], rgb[2], rgb[3])
-		end
-	end
+local function sanitizeName(raw)
+    if type(raw) ~= "string" then return nil end
+    local n = raw:match("^%s*(.-)%s*$")
+    n = n:gsub('[%c/\\:%*%?"<>|]', "")
+    n = n:gsub("[%.%s]+$", "")
+    if #n == 0 then return nil end
+    if #n > 30 then n = n:sub(1, 30) end
+    return n
 end
 
-loadTheme()
-autoLoad()
+local function saveProfile(name)
+    if not fsOK then return false, "파일 시스템 사용 불가" end
+    local ok, err = pcall(function()
+        local data = {}
+        for n, on in pairs(states) do
+            if type(on) == "boolean" then
+                data[n] = on
+            end
+        end
+        writefile("harumavape/profiles/" .. name .. ".json", HttpService:JSONEncode(data))
+    end)
+    return ok, err
+end
 
+local function loadProfile(name)
+    if not fsOK then return false, "파일 시스템 사용 불가" end
+    local ok, err = pcall(function()
+        local path = "harumavape/profiles/" .. name .. ".json"
+        if not isfile(path) then
+            error("파일 없음", 0)
+        end
+        local data = HttpService:JSONDecode(readfile(path))
+        if type(data) ~= "table" then
+            error("잘못된 데이터 형식", 0)
+        end
+        for k in pairs(states) do
+            states[k] = false
+        end
+        for n, v in pairs(data) do
+            if VALID_MODULES[n] and type(v) == "boolean" then
+                states[n] = v
+            end
+        end
+    end)
+    return ok, err
+end
 
--- 색상 프리셋
-local PRESETS = {
-	{name = "Vape", bg = Color3.fromRGB(24,25,26), accent = Color3.fromRGB(236,80,154)},
-	{name = "하늘", bg = Color3.fromRGB(20,25,30), accent = Color3.fromRGB(80,170,255)},
-	{name = "민트", bg = Color3.fromRGB(20,28,24), accent = Color3.fromRGB(80,230,160)},
-	{name = "보라", bg = Color3.fromRGB(24,20,30), accent = Color3.fromRGB(170,100,255)},
-	{name = "빨강", bg = Color3.fromRGB(28,20,20), accent = Color3.fromRGB(255,80,80)},
-	{name = "노랑", bg = Color3.fromRGB(30,28,20), accent = Color3.fromRGB(255,200,60)},
-}
+local function deleteProfile(name)
+    if not fsOK then return false, "파일 시스템 사용 불가" end
+    local ok, err = pcall(function()
+        local path = "harumavape/profiles/" .. name .. ".json"
+        if isfile(path) then
+            delfile(path)
+        else
+            error("파일 없음", 0)
+        end
+    end)
+    return ok, err
+end
 
--- 카테고리 + 모듈 데이터
-local DATA = {
-	{name = "전투", icon = "⚔", modules = {"AimAssist","오토클리커","HitregAdjuster","Reach","SilentAim","SilentAura","Sprint","TriggerBot","Velocity"}},
-	{name = "Blatant", icon = "☠", modules = {"AntiFall","AntiVoidFlag","CannonSpeed","FastBreak","HighJump","HitBoxes","InfiniteFly","InfiniteJump","KeepSprint","Killaura","LongJump","NoFall","NoSlow"}},
-	{name = "Render", icon = "👁", modules = {"BedESP","BedPlates","Chams","CropESP","ESP","FPSBooster","아이템ESP","KitDisplay","KitESP","Shaders","SkinChanger","StorageESP"}},
-	{name = "유틸리티", icon = "🔧", modules = {"AntiSuffocate","AutoMatchDodge","AutoPearl","AutoQueue","AutoShoot","AutoVoidDrop","CheatDetector","DeviceSpoofer","FakeLag","InfiniteKrystal","MatchHistoryViewer","NickHider","Nuker"}},
-	{name = "World", icon = "🌍", modules = {"Anti-AFK","AutoTool","BedProtector","Block-In","ChestSteal","FastPlace","Freecam","KitSpy","PhaseMine"}},
-	{name = "인벤토리", icon = "📦", modules = {"ArmorSwitch","AutoBuy","AutoChestSplit","AutoConsume","AutoFish","AutoHotbar","AutoSteal","FastConsume"}},
-	{name = "키트", icon = "👤", modules = {"AutoAbaddon","AutoAgni","AutoArachne","AutoBeekeeper","AutoBountyHunter","AutoBuilder","AutoCaitlyn","AutoCard","AutoCobalt","AutoCogsworth","AutoConqueror","AutoCrowowolf","AutoCyber"}},
-}
-local MISC = {"Friends", "Profiles", "Targets"}
+-- ================== 모듈 행 상태 ==================
 
--- ScreenGui
-local screenGui = Instance.new("ScreenGui")
-screenGui.Name = "HARUMAVAPE"
-screenGui.IgnoreGuiInset = true
-screenGui.ResetOnSpawn = false
-screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-screenGui.Parent = playerGui
+local function applyRowState(row, modName)
+    if states[modName] then
+        row.BackgroundColor3 = COLOR.ModuleOn
+        row.BackgroundTransparency = 0
+    else
+        row.BackgroundTransparency = 1
+    end
+end
 
--- 메인 프레임 (사이드바)
+local function registerRow(modName, row)
+    if not moduleButtons[modName] then
+        moduleButtons[modName] = {}
+    end
+    table.insert(moduleButtons[modName], row)
+end
+
+local function unregisterRow(modName, row)
+    local list = moduleButtons[modName]
+    if list then
+        for i = #list, 1, -1 do
+            if list[i] == row then
+                table.remove(list, i)
+            end
+        end
+    end
+end
+
+local function refreshModuleButtons()
+    for name, list in pairs(moduleButtons) do
+        for _, row in ipairs(list) do
+            pcall(function()
+                if row.Parent then
+                    applyRowState(row, name)
+                end
+            end)
+        end
+    end
+end
+
+-- ================== 루트 + UI 스케일 ==================
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "HARUMAVAPE"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.DisplayOrder = 999
+pcall(function()
+    gui.Parent = game:GetService("CoreGui")
+end)
+if not gui.Parent then
+    gui.Parent = player:WaitForChild("PlayerGui")
+end
+
+local root = Instance.new("Frame")
+root.Size = UDim2.new(1, 0, 1, 0)
+root.BackgroundTransparency = 1
+root.Parent = gui
+
+local rootScale = Instance.new("UIScale")
+rootScale.Scale = 1
+rootScale.Parent = root
+
+local function applyScale(v)
+    v = math.clamp(v, 0.5, 2)
+    currentScale = v
+    rootScale.Scale = v
+end
+
+local function autoScaleValue()
+    local cam = workspace.CurrentCamera
+    local vh = (cam and cam.ViewportSize.Y) or 720
+    return math.clamp(vh / 900, 0.8, 1.2)
+end
+
+local function watchCamera()
+    if cameraConn then
+        cameraConn:Disconnect()
+        cameraConn = nil
+    end
+    local cam = workspace.CurrentCamera
+    if cam then
+        cameraConn = cam:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+            if scaleMode == "auto" then
+                applyScale(autoScaleValue())
+            end
+        end)
+    end
+end
+
+bind(workspace:GetPropertyChangedSignal("CurrentCamera"), function()
+    watchCamera()
+    if scaleMode == "auto" then
+        applyScale(autoScaleValue())
+    end
+end)
+
+-- ================== GUI 프레임 ==================
+
 local mainFrame = Instance.new("Frame")
-mainFrame.Size = UDim2.new(0, 200, 0, 420)
-mainFrame.Position = UDim2.new(0, 15, 0.5, -210)
-mainFrame.BackgroundColor3 = THEME.Sidebar
+mainFrame.Size = UDim2.new(0, 230, 0, 560)
+mainFrame.Position = UDim2.new(0, 15, 0.5, -280)
+mainFrame.BackgroundColor3 = COLOR.Sidebar
 mainFrame.BorderSizePixel = 0
-mainFrame.Parent = screenGui
-trackTheme(mainFrame, "Sidebar")
+mainFrame.Parent = root
+addCorner(mainFrame, 8)
 
-local mc = Instance.new("UICorner")
-mc.CornerRadius = UDim.new(0, 8)
-mc.Parent = mainFrame
+local logoBox = Instance.new("Frame")
+logoBox.Size = UDim2.new(0, 26, 0, 26)
+logoBox.Position = UDim2.new(0, 12, 0, 9)
+logoBox.BackgroundColor3 = COLOR.ModuleOn
+logoBox.BorderSizePixel = 0
+logoBox.Parent = mainFrame
+addCorner(logoBox, 7)
 
-local mainStroke = Instance.new("UIStroke")
-mainStroke.Color = THEME.Divider
-mainStroke.Thickness = 1
-mainStroke.Parent = mainFrame
-trackTheme(mainStroke, "Divider", "Color")
+local logoBoxInner = Instance.new("Frame")
+logoBoxInner.Size = UDim2.new(0, 16, 0, 16)
+logoBoxInner.Position = UDim2.new(0.5, -8, 0.5, -8)
+logoBoxInner.BackgroundColor3 = COLOR.Sidebar
+logoBoxInner.BorderSizePixel = 0
+logoBoxInner.Parent = logoBox
+addCorner(logoBoxInner, 5)
 
--- 로고
+local logoLetter = Instance.new("TextLabel")
+logoLetter.Size = UDim2.new(1, 0, 1, 0)
+logoLetter.BackgroundTransparency = 1
+logoLetter.Text = "H"
+logoLetter.TextColor3 = COLOR.ModuleOn
+logoLetter.Font = Enum.Font.GothamBlack
+logoLetter.TextSize = 13
+logoLetter.Parent = logoBoxInner
+
 local logo = Instance.new("TextLabel")
-logo.Size = UDim2.new(1, -60, 0, 36)
-logo.Position = UDim2.new(0, 10, 0, 4)
+logo.Name = "LogoDrag"
+logo.Size = UDim2.new(1, -70, 0, 44)
+logo.Position = UDim2.new(0, 46, 0, 0)
 logo.BackgroundTransparency = 1
-logo.Text = "HARUMA"
-logo.TextColor3 = THEME.Text
-logo.TextSize = 18
-logo.Font = Enum.Font.GothamBlack
+logo.Text = "harumavape"
+logo.TextColor3 = COLOR.Text
+logo.Font = Enum.Font.GothamBold
+logo.TextSize = 15
 logo.TextXAlignment = Enum.TextXAlignment.Left
 logo.Parent = mainFrame
-trackTheme(logo, "Text", "TextColor3")
 
-local logoBadge = Instance.new("TextLabel")
-logoBadge.Size = UDim2.new(0, 28, 0, 16)
-logoBadge.Position = UDim2.new(0, 92, 0, 14)
-logoBadge.BackgroundColor3 = THEME.Accent
-logoBadge.Text = "v1"
-logoBadge.TextColor3 = Color3.new(1,1,1)
-logoBadge.TextSize = 10
-logoBadge.Font = Enum.Font.GothamBold
-logoBadge.Parent = mainFrame
-trackTheme(logoBadge, "Accent")
+local collapseBtn = Instance.new("TextButton")
+collapseBtn.Size = UDim2.new(0, 24, 0, 44)
+collapseBtn.Position = UDim2.new(1, -30, 0, 0)
+collapseBtn.BackgroundTransparency = 1
+collapseBtn.Text = "^"
+collapseBtn.TextColor3 = COLOR.TextDim
+collapseBtn.Font = Enum.Font.GothamBold
+collapseBtn.TextSize = 13
+collapseBtn.Parent = mainFrame
 
-local bc = Instance.new("UICorner")
-bc.CornerRadius = UDim.new(0, 4)
-bc.Parent = logoBadge
+local searchBox = Instance.new("TextBox")
+searchBox.Size = UDim2.new(1, -24, 0, 28)
+searchBox.Position = UDim2.new(0, 12, 0, 50)
+searchBox.BackgroundColor3 = COLOR.Section
+searchBox.BorderSizePixel = 0
+searchBox.PlaceholderText = "search modules"
+searchBox.Text = ""
+searchBox.TextColor3 = COLOR.Text
+searchBox.PlaceholderColor3 = COLOR.TextDim
+searchBox.Font = Enum.Font.Gotham
+searchBox.TextSize = 12
+searchBox.TextXAlignment = Enum.TextXAlignment.Left
+searchBox.ClearTextOnFocus = false
+searchBox.Parent = mainFrame
+addCorner(searchBox, 5)
 
--- ⚙ 설정 버튼
-local settingsBtn = Instance.new("TextButton")
-settingsBtn.Size = UDim2.new(0, 26, 0, 26)
-settingsBtn.Position = UDim2.new(1, -34, 0, 8)
-settingsBtn.BackgroundTransparency = 1
-settingsBtn.Text = "⚙"
-settingsBtn.TextColor3 = THEME.TextDim
-settingsBtn.TextSize = 16
-settingsBtn.Parent = mainFrame
-trackTheme(settingsBtn, "TextDim", "TextColor3")
+local sbPad = Instance.new("UIPadding")
+sbPad.PaddingLeft = UDim.new(0, 8)
+sbPad.Parent = searchBox
 
+local slashBadge = Instance.new("TextLabel")
+slashBadge.Size = UDim2.new(0, 18, 0, 18)
+slashBadge.Position = UDim2.new(1, -23, 0, 5)
+slashBadge.BackgroundColor3 = COLOR.Hover
+slashBadge.Text = "/"
+slashBadge.TextColor3 = COLOR.TextDim
+slashBadge.Font = Enum.Font.GothamBold
+slashBadge.TextSize = 11
+slashBadge.Parent = searchBox
+addCorner(slashBadge, 3)
 
--- 카테고리 리스트
 local listFrame = Instance.new("ScrollingFrame")
-listFrame.Size = UDim2.new(1, -16, 1, -90)
-listFrame.Position = UDim2.new(0, 8, 0, 44)
+listFrame.Size = UDim2.new(1, -16, 1, -186)
+listFrame.Position = UDim2.new(0, 8, 0, 86)
 listFrame.BackgroundTransparency = 1
 listFrame.BorderSizePixel = 0
 listFrame.ScrollBarThickness = 2
-listFrame.ScrollBarImageColor3 = THEME.Divider
-listFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
 listFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+listFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
 listFrame.Parent = mainFrame
 
 local listLayout = Instance.new("UIListLayout")
-listLayout.Padding = UDim.new(0, 4)
-listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+listLayout.Padding = UDim.new(0, 3)
 listLayout.Parent = listFrame
 
-local listPad = Instance.new("UIPadding")
-listPad.PaddingTop = UDim.new(0, 4)
-listPad.Parent = listFrame
-
--- 모듈 컬럼 홀더 (오른쪽)
 local columnsHolder = Instance.new("Frame")
-columnsHolder.Size = UDim2.new(0, 900, 1, 0)
-columnsHolder.Position = UDim2.new(0, 215, 0, 0)
+columnsHolder.Size = UDim2.new(0, 2000, 0, 560)
+columnsHolder.Position = UDim2.new(0, 253, 0.5, -280)
 columnsHolder.BackgroundTransparency = 1
-columnsHolder.Parent = screenGui
+columnsHolder.Parent = root
 
--- 열려있는 컬럼 관리
-local openColumns = {}
+local colsLayout = Instance.new("UIListLayout")
+colsLayout.FillDirection = Enum.FillDirection.Horizontal
+colsLayout.Padding = UDim.new(0, 8)
+colsLayout.SortOrder = Enum.SortOrder.LayoutOrder
+colsLayout.Parent = columnsHolder
 
-local function closeAllColumns()
-	for _, frame in pairs(openColumns) do
-		frame:Destroy()
-	end
-	openColumns = {}
-end
+-- ================== 설정 영역 ==================
 
--- createCategory 함수
-local function createCategory(data, order)
-	local btn = Instance.new("TextButton")
-	btn.Size = UDim2.new(1, 0, 0, 34)
-	btn.BackgroundColor3 = THEME.Section
-	btn.BorderSizePixel = 0
-	btn.Text = ""
-	btn.AutoButtonColor = false
-	btn.LayoutOrder = order
-	btn.Parent = listFrame
-	trackTheme(btn, "Section")
+local settingsFrame = Instance.new("Frame")
+settingsFrame.Size = UDim2.new(1, -20, 0, 88)
+settingsFrame.Position = UDim2.new(0, 10, 1, -96)
+settingsFrame.BackgroundTransparency = 1
+settingsFrame.Parent = mainFrame
 
-	local c1 = Instance.new("UICorner")
-	c1.CornerRadius = UDim.new(0, 6)
-	c1.Parent = btn
+local connectIcon = Instance.new("TextLabel")
+connectIcon.Size = UDim2.new(0, 20, 0, 26)
+connectIcon.Position = UDim2.new(0, 0, 0, 0)
+connectIcon.BackgroundTransparency = 1
+connectIcon.Text = "◌"
+connectIcon.TextColor3 = COLOR.TextDim
+connectIcon.Font = Enum.Font.Gotham
+connectIcon.TextSize = 13
+connectIcon.Parent = settingsFrame
 
-	local icon = Instance.new("TextLabel")
-	icon.Size = UDim2.new(0, 22, 1, 0)
-	icon.Position = UDim2.new(0, 8, 0, 0)
-	icon.BackgroundTransparency = 1
-	icon.Text = data.icon
-	icon.TextColor3 = THEME.TextDim
-	icon.TextSize = 14
-	icon.Parent = btn
-	trackTheme(icon, "TextDim", "TextColor3")
+local connectLabel = Instance.new("TextLabel")
+connectLabel.Size = UDim2.new(1, -110, 0, 26)
+connectLabel.Position = UDim2.new(0, 22, 0, 0)
+connectLabel.BackgroundTransparency = 1
+connectLabel.Text = "disconnected"
+connectLabel.TextColor3 = COLOR.TextDim
+connectLabel.Font = Enum.Font.Gotham
+connectLabel.TextSize = 12
+connectLabel.TextXAlignment = Enum.TextXAlignment.Left
+connectLabel.Parent = settingsFrame
 
-	local label = Instance.new("TextLabel")
-	label.Size = UDim2.new(1, -40, 1, 0)
-	label.Position = UDim2.new(0, 34, 0, 0)
-	label.BackgroundTransparency = 1
-	label.Text = data.name
-	label.TextColor3 = THEME.Text
-	label.TextSize = 13
-	label.Font = Enum.Font.Gotham
-	label.TextXAlignment = Enum.TextXAlignment.Left
-	label.Parent = btn
-	trackTheme(label, "Text", "TextColor3")
+local connectBtn = Instance.new("TextButton")
+connectBtn.Size = UDim2.new(0, 60, 0, 26)
+connectBtn.Position = UDim2.new(1, -60, 0, 0)
+connectBtn.BackgroundTransparency = 1
+connectBtn.Text = "connect"
+connectBtn.TextColor3 = COLOR.Text
+connectBtn.Font = Enum.Font.GothamBold
+connectBtn.TextSize = 12
+connectBtn.Parent = settingsFrame
 
-	local arrow = Instance.new("TextLabel")
-	arrow.Size = UDim2.new(0, 16, 1, 0)
-	arrow.Position = UDim2.new(1, -20, 0, 0)
-	arrow.BackgroundTransparency = 1
-	arrow.Text = "›"
-	arrow.TextColor3 = THEME.TextDim
-	arrow.TextSize = 14
-	arrow.Parent = btn
-	trackTheme(arrow, "TextDim", "TextColor3")
+local connected = false
+local checking = false
 
-	btn.MouseEnter:Connect(function()
-		TweenService:Create(btn, TweenInfo.new(0.15), {BackgroundColor3 = THEME.Hover}):Play()
-	end)
-	btn.MouseLeave:Connect(function()
-		TweenService:Create(btn, TweenInfo.new(0.15), {BackgroundColor3 = THEME.Section}):Play()
-	end)
-
-	return btn
-end
-
-
--- createColumn 함수 (카테고리 클릭하면 오른쪽에 뜨는 모듈 컬럼)
-local function createColumn(catData, xOffset)
-	local col = Instance.new("Frame")
-	col.Size = UDim2.new(0, 210, 0, 0)
-	col.Position = UDim2.new(0, xOffset, 0, 0)
-	col.BackgroundColor3 = THEME.Background
-	col.BorderSizePixel = 0
-	col.Parent = columnsHolder
-	trackTheme(col, "Background")
-
-	local cc = Instance.new("UICorner")
-	cc.CornerRadius = UDim.new(0, 8)
-	cc.Parent = col
-
-	local colStroke = Instance.new("UIStroke")
-	colStroke.Color = THEME.Divider
-	colStroke.Thickness = 1
-	colStroke.Parent = col
-	trackTheme(colStroke, "Divider", "Color")
-
-	-- 헤더
-	local header = Instance.new("TextLabel")
-	header.Size = UDim2.new(1, -16, 0, 32)
-	header.Position = UDim2.new(0, 8, 0, 6)
-	header.BackgroundTransparency = 1
-	header.Text = catData.icon .. "  " .. catData.name
-	header.TextColor3 = THEME.Text
-	header.TextSize = 14
-	header.Font = Enum.Font.GothamBold
-	header.TextXAlignment = Enum.TextXAlignment.Left
-	header.Parent = col
-	trackTheme(header, "Text", "TextColor3")
-
-	-- 모듈 리스트
-	local moduleList = Instance.new("Frame")
-	moduleList.Size = UDim2.new(1, -12, 0, #catData.modules * 30 + 8)
-	moduleList.Position = UDim2.new(0, 6, 0, 40)
-	moduleList.BackgroundTransparency = 1
-	moduleList.Parent = col
-
-	local mLayout = Instance.new("UIListLayout")
-	mLayout.Padding = UDim.new(0, 3)
-	mLayout.Parent = moduleList
-
-	for i, modName in ipairs(catData.modules) do
-		local mBtn = Instance.new("TextButton")
-		mBtn.Name = modName
-		mBtn.Size = UDim2.new(1, 0, 0, 27)
-		mBtn.BackgroundColor3 = THEME.Module
-		mBtn.BorderSizePixel = 0
-		mBtn.Text = ""
-		mBtn.AutoButtonColor = false
-		mBtn.LayoutOrder = i
-		mBtn.Parent = moduleList
-		trackTheme(mBtn, "Module")
-
-		local mc2 = Instance.new("UICorner")
-		mc2.CornerRadius = UDim.new(0, 5)
-		mc2.Parent = mBtn
-
-		local mLabel = Instance.new("TextLabel")
-		mLabel.Size = UDim2.new(1, -30, 1, 0)
-		mLabel.Position = UDim2.new(0, 8, 0, 0)
-		mLabel.BackgroundTransparency = 1
-		mLabel.Text = modName
-		mLabel.TextColor3 = THEME.Text
-		mLabel.TextSize = 12
-		mLabel.Font = Enum.Font.Gotham
-		mLabel.TextXAlignment = Enum.TextXAlignment.Left
-		mLabel.Parent = mBtn
-
-		local kebab = Instance.new("TextButton")
-		kebab.Size = UDim2.new(0, 20, 1, 0)
-		kebab.Position = UDim2.new(1, -24, 0, 0)
-		kebab.BackgroundTransparency = 1
-		kebab.Text = "⋮"
-		kebab.TextColor3 = THEME.TextDim
-		kebab.TextSize = 14
-		kebab.Font = Enum.Font.GothamBold
-		kebab.Parent = mBtn
-		kebab.MouseButton1Click:Connect(function()
-			print("[HARUMAVAPE] 설정 열기: " .. modName)
-		end)
-
-		-- 토글 상태에 따라 색 업데이트하는 함수
-		local function updateColor()
-			if states[modName] then
-				mBtn.BackgroundColor3 = THEME.ModuleOn
-				mLabel.TextColor3 = Color3.new(1,1,1)
-				kebab.TextColor3 = Color3.new(1,1,1)
-			else
-				mBtn.BackgroundColor3 = THEME.Module
-				mLabel.TextColor3 = THEME.Text
-				kebab.TextColor3 = THEME.TextDim
-			end
-		end
-
-		-- 테마 바뀔 때도 색 갱신되게 등록
-		if not colorUpdaters[modName] then colorUpdaters[modName] = {} end
-		table.insert(colorUpdaters[modName], updateColor)
-
-		mBtn.MouseEnter:Connect(function()
-			if not states[modName] then
-				TweenService:Create(mBtn, TweenInfo.new(0.1), {BackgroundColor3 = THEME.Hover}):Play()
-			end
-		end)
-		mBtn.MouseLeave:Connect(function()
-			updateColor()
-		end)
-
-		mBtn.MouseButton1Click:Connect(function()
-			states[modName] = not states[modName]
-			updateColor()
-			print("[HARUMAVAPE] " .. modName .. " = " .. tostring(states[modName]))
-			autoSave()
-		end)
-
-		updateColor()
-	end
-
-	local height = 40 + #catData.modules * 30 + 10
-	col.Size = UDim2.new(0, 210, 0, height)
-	return col
-end
-
-
--- ═══════════════════════════════════
--- 테마 편집 창
--- ═══════════════════════════════════
-local themeWindow = Instance.new("Frame")
-themeWindow.Size = UDim2.new(0, 260, 0, 300)
-themeWindow.Position = UDim2.new(0, 220, 0, 0)
-themeWindow.BackgroundColor3 = THEME.Background
-themeWindow.BorderSizePixel = 0
-themeWindow.Visible = false
-themeWindow.Parent = screenGui
-trackTheme(themeWindow, "Background")
-
-local twCorner = Instance.new("UICorner")
-twCorner.CornerRadius = UDim.new(0, 8)
-twCorner.Parent = themeWindow
-
-local twStroke = Instance.new("UIStroke")
-twStroke.Color = THEME.Divider
-twStroke.Thickness = 1
-twStroke.Parent = themeWindow
-trackTheme(twStroke, "Divider", "Color")
-
-local twTitle = Instance.new("TextLabel")
-twTitle.Size = UDim2.new(1, -20, 0, 30)
-twTitle.Position = UDim2.new(0, 10, 0, 6)
-twTitle.BackgroundTransparency = 1
-twTitle.Text = "🎨 테마 설정"
-twTitle.TextColor3 = THEME.Text
-twTitle.TextSize = 14
-twTitle.Font = Enum.Font.GothamBold
-twTitle.TextXAlignment = Enum.TextXAlignment.Left
-twTitle.Parent = themeWindow
-trackTheme(twTitle, "Text", "TextColor3")
-
--- 프리셋 색상 버튼들
-local presetRow = Instance.new("Frame")
-presetRow.Size = UDim2.new(1, -20, 0, 28)
-presetRow.Position = UDim2.new(0, 10, 0, 40)
-presetRow.BackgroundTransparency = 1
-presetRow.Parent = themeWindow
-
-local presetLayout = Instance.new("UIListLayout")
-presetLayout.FillDirection = Enum.FillDirection.Horizontal
-presetLayout.Padding = UDim.new(0, 6)
-presetLayout.Parent = presetRow
-
--- RGB 값 (슬라이더와 동기화)
-local RGB = {R = 236, G = 80, B = 154}
-
--- 프리셋 클릭 → 색 적용
-for i, preset in ipairs(PRESETS) do
-	local pBtn = Instance.new("TextButton")
-	pBtn.Size = UDim2.new(0, 34, 0, 28)
-	pBtn.BackgroundColor3 = preset.accent
-	pBtn.Text = ""
-	pBtn.Parent = presetRow
-
-	local pc = Instance.new("UICorner")
-	pc.CornerRadius = UDim.new(0, 4)
-	pc.Parent = pBtn
-
-	pBtn.MouseButton1Click:Connect(function()
-		THEME.Background = preset.bg
-		THEME.Accent = preset.accent
-		THEME.ModuleOn = preset.accent
-		RGB.R = math.floor(preset.accent.R * 255)
-		RGB.G = math.floor(preset.accent.G * 255)
-		RGB.B = math.floor(preset.accent.B * 255)
-		refreshAllColors()
-		saveTheme()
-	end)
-end
-
--- RGB 슬라이더 3개 (R, G, B)
-local sliderRefs = {}
-for i, channel in ipairs({"R", "G", "B"}) do
-	local row = Instance.new("Frame")
-	row.Size = UDim2.new(1, -20, 0, 26)
-	row.Position = UDim2.new(0, 10, 0, 78 + (i-1) * 32)
-	row.BackgroundColor3 = THEME.Section
-	row.Parent = themeWindow
-	trackTheme(row, "Section")
-
-	local rc = Instance.new("UICorner")
-	rc.CornerRadius = UDim.new(0, 4)
-	rc.Parent = row
-
-	local lbl = Instance.new("TextLabel")
-	lbl.Size = UDim2.new(0, 18, 1, 0)
-	lbl.Position = UDim2.new(0, 6, 0, 0)
-	lbl.BackgroundTransparency = 1
-	lbl.Text = channel
-	lbl.TextColor3 = THEME.Text
-	lbl.TextSize = 12
-	lbl.Font = Enum.Font.GothamBold
-	lbl.Parent = row
-	trackTheme(lbl, "Text", "TextColor3")
-
-	local track = Instance.new("TextButton")
-	track.Size = UDim2.new(1, -80, 0, 6)
-	track.Position = UDim2.new(0, 30, 0.5, -3)
-	track.BackgroundColor3 = Color3.fromRGB(60, 60, 65)
-	track.Text = ""
-	track.AutoButtonColor = false
-	track.Parent = row
-
-	local fill = Instance.new("Frame")
-	fill.Size = UDim2.new(0.5, 0, 1, 0)
-	fill.BackgroundColor3 = THEME.Accent
-	fill.BorderSizePixel = 0
-	fill.Parent = track
-
-	local fc = Instance.new("UICorner")
-	fc.CornerRadius = UDim.new(0, 3)
-	fc.Parent = fill
-
-	local valLabel = Instance.new("TextLabel")
-	valLabel.Size = UDim2.new(0, 34, 1, 0)
-	valLabel.Position = UDim2.new(1, -38, 0, 0)
-	valLabel.BackgroundTransparency = 1
-	valLabel.Text = "128"
-	valLabel.TextColor3 = THEME.TextDim
-	valLabel.TextSize = 11
-	valLabel.Font = Enum.Font.Gotham
-	valLabel.Parent = row
-	trackTheme(valLabel, "TextDim", "TextColor3")
-
-	sliderRefs[channel] = {track = track, fill = fill, valLabel = valLabel}
-end
-
--- 슬라이더 드래그 로직
-for channel, s in pairs(sliderRefs) do
-	local draggingSlider = false
-
-	local function update(pos)
-		local mouse = UserInputService:GetMouseLocation()
-		local absPos = s.track.AbsolutePosition
-		local absSize = s.track.AbsoluteSize.X
-		if absSize <= 0 then return end
-		local rel = math.clamp((mouse.X - absPos.X) / absSize, 0, 1)
-		RGB[channel] = math.floor(rel * 255)
-		s.fill.Size = UDim2.new(rel, 0, 1, 0)
-		s.valLabel.Text = tostring(RGB[channel])
-		THEME.Accent = Color3.fromRGB(RGB.R, RGB.G, RGB.B)
-		THEME.ModuleOn = THEME.Accent
-		refreshAllColors()
-	end
-
-	s.track.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 then
-			draggingSlider = true
-			update(input.Position)
-		end
-	end)
-
-	UserInputService.InputChanged:Connect(function(input)
-		if draggingSlider and input.UserInputType == Enum.UserInputType.MouseMovement then
-			update(input.Position)
-		end
-	end)
-
-	UserInputService.InputEnded:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 then
-			draggingSlider = false
-			saveTheme()
-		end
-	end)
-end
-
--- RGB 슬라이더 초기값 설정 (저장된 테마 반영)
-RGB.R = math.floor(THEME.Accent.R * 255)
-RGB.G = math.floor(THEME.Accent.G * 255)
-RGB.B = math.floor(THEME.Accent.B * 255)
-for channel, s in pairs(sliderRefs) do
-	local v = RGB[channel] / 255
-	s.fill.Size = UDim2.new(v, 0, 1, 0)
-	s.valLabel.Text = tostring(RGB[channel])
-end
-
--- 색 저장 버튼
-local saveThemeBtn = Instance.new("TextButton")
-saveThemeBtn.Size = UDim2.new(1, -20, 0, 30)
-saveThemeBtn.Position = UDim2.new(0, 10, 0, 182)
-saveThemeBtn.BackgroundColor3 = THEME.Accent
-saveThemeBtn.Text = "💾  이 색으로 저장"
-saveThemeBtn.TextColor3 = Color3.new(1,1,1)
-saveThemeBtn.TextSize = 12
-saveThemeBtn.Font = Enum.Font.GothamBold
-saveThemeBtn.Parent = themeWindow
-trackTheme(saveThemeBtn, "Accent")
-
-local sc = Instance.new("UICorner")
-sc.CornerRadius = UDim.new(0, 5)
-sc.Parent = saveThemeBtn
-
-saveThemeBtn.MouseButton1Click:Connect(function()
-	saveTheme()
-	print("[HARUMAVAPE] 테마 저장됨")
+connectBtn.MouseButton1Click:Connect(function()
+    if checking then return end
+    if connected then
+        connected = false
+        connectLabel.Text = "disconnected"
+        connectLabel.TextColor3 = COLOR.TextDim
+        connectBtn.Text = "connect"
+        return
+    end
+    checking = true
+    connectBtn.Text = "..."
+    task.spawn(function()
+        local ok, body = pcall(function()
+            return game:HttpGet("https://raw.githubusercontent.com/kEn840525/HARUMAVAPE/main/loader.lua")
+        end)
+        ok = ok and type(body) == "string" and body:find("HARUMAVAPE", 1, true) ~= nil
+        connected = ok
+        connectLabel.Text = ok and "connected" or "disconnected"
+        connectLabel.TextColor3 = ok and COLOR.Text or COLOR.TextDim
+        connectBtn.Text = ok and "disconnect" or "connect"
+        checking = false
+    end)
 end)
 
+local uiScaleLabel = Instance.new("TextLabel")
+uiScaleLabel.Size = UDim2.new(1, -70, 0, 26)
+uiScaleLabel.Position = UDim2.new(0, 0, 0, 31)
+uiScaleLabel.BackgroundTransparency = 1
+uiScaleLabel.Text = "ui scale"
+uiScaleLabel.TextColor3 = COLOR.TextDim
+uiScaleLabel.Font = Enum.Font.Gotham
+uiScaleLabel.TextSize = 12
+uiScaleLabel.TextXAlignment = Enum.TextXAlignment.Left
+uiScaleLabel.Parent = settingsFrame
 
--- ═══════════════════════════════════
--- 프로필 창
--- ═══════════════════════════════════
+local scaleBtn = Instance.new("TextButton")
+scaleBtn.Size = UDim2.new(0, 54, 0, 20)
+scaleBtn.Position = UDim2.new(1, -54, 0, 34)
+scaleBtn.BackgroundColor3 = COLOR.Section
+scaleBtn.BorderSizePixel = 0
+scaleBtn.Text = "auto"
+scaleBtn.TextColor3 = COLOR.TextDim
+scaleBtn.Font = Enum.Font.Gotham
+scaleBtn.TextSize = 11
+scaleBtn.Parent = settingsFrame
+addCorner(scaleBtn, 4)
+
+local scaleOptions = {"auto", "0.8x", "1.0x", "1.2x"}
+local scaleIndex = 1
+
+scaleBtn.MouseButton1Click:Connect(function()
+    scaleIndex = scaleIndex + 1
+    if scaleIndex > #scaleOptions then
+        scaleIndex = 1
+    end
+    local txt = scaleOptions[scaleIndex]
+    scaleBtn.Text = txt
+    if txt == "auto" then
+        scaleMode = "auto"
+        applyScale(autoScaleValue())
+    else
+        scaleMode = "fixed"
+        local v = tonumber(txt:sub(1, -2))
+        if v then
+            applyScale(v)
+        end
+    end
+end)
+
+local toggleKey = Enum.KeyCode.RightShift
+local rebinding = false
+
+local nativeLabel = Instance.new("TextButton")
+nativeLabel.Size = UDim2.new(1, -70, 0, 26)
+nativeLabel.Position = UDim2.new(0, 0, 0, 62)
+nativeLabel.BackgroundTransparency = 1
+nativeLabel.Text = "native"
+nativeLabel.TextColor3 = COLOR.TextDim
+nativeLabel.Font = Enum.Font.Gotham
+nativeLabel.TextSize = 12
+nativeLabel.TextXAlignment = Enum.TextXAlignment.Left
+nativeLabel.AutoButtonColor = false
+nativeLabel.Parent = settingsFrame
+
+local rshiftBadge = Instance.new("TextButton")
+rshiftBadge.Size = UDim2.new(0, 50, 0, 18)
+rshiftBadge.Position = UDim2.new(0, 52, 0, 66)
+rshiftBadge.BackgroundColor3 = COLOR.Section
+rshiftBadge.Text = "rshift"
+rshiftBadge.TextColor3 = COLOR.TextDim
+rshiftBadge.Font = Enum.Font.Gotham
+rshiftBadge.TextSize = 10
+rshiftBadge.AutoButtonColor = false
+rshiftBadge.Parent = settingsFrame
+addCorner(rshiftBadge, 3)
+
+local function startRebind()
+    if not rebinding then
+        rebinding = true
+        rshiftBadge.Text = "press key"
+    end
+end
+
+rshiftBadge.MouseButton1Click:Connect(startRebind)
+nativeLabel.MouseButton1Click:Connect(startRebind)
+
+-- ================== 모듈 행 ==================
+
+local function makeModuleRow(parent, modName, register)
+    local row = Instance.new("TextButton")
+    row.Name = modName
+    row.Size = UDim2.new(1, -6, 0, 26)
+    row.BackgroundTransparency = 1
+    row.BorderSizePixel = 0
+    row.Text = ""
+    row.AutoButtonColor = false
+    row.Parent = parent
+    addCorner(row, 4)
+
+    local pin = Instance.new("Frame")
+    pin.Size = UDim2.new(0, 3, 0, 12)
+    pin.Position = UDim2.new(0, 10, 0.5, -6)
+    pin.BackgroundColor3 = COLOR.ModuleOn
+    pin.BorderSizePixel = 0
+    pin.Parent = row
+    addCorner(pin, 2)
+
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, -50, 1, 0)
+    label.Position = UDim2.new(0, 22, 0, 0)
+    label.BackgroundTransparency = 1
+    label.Text = modName:lower()
+    label.TextColor3 = COLOR.Text
+    label.Font = Enum.Font.Gotham
+    label.TextSize = 12
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.Parent = row
+
+    local kebab = Instance.new("TextButton")
+    kebab.Size = UDim2.new(0, 26, 1, 0)
+    kebab.Position = UDim2.new(1, -28, 0, 0)
+    kebab.BackgroundTransparency = 1
+    kebab.Text = "..."
+    kebab.TextColor3 = COLOR.TextDim
+    kebab.Font = Enum.Font.GothamBold
+    kebab.TextSize = 11
+    kebab.Parent = row
+
+    if register then
+        registerRow(modName, row)
+    end
+    applyRowState(row, modName)
+
+    kebab.MouseButton1Click:Connect(function()
+        print("[HARUMAVAPE] " .. modName .. " 설정 - 준비 중")
+    end)
+
+    row.MouseEnter:Connect(function()
+        if not states[modName] then
+            row.BackgroundColor3 = COLOR.Hover
+            row.BackgroundTransparency = 0
+        end
+    end)
+
+    row.MouseLeave:Connect(function()
+        applyRowState(row, modName)
+    end)
+
+    row.MouseButton1Click:Connect(function()
+        states[modName] = not states[modName]
+        applyRowState(row, modName)
+        refreshModuleButtons()
+        autoSave()
+        print("[HARUMAVAPE] " .. modName .. " : " .. tostring(states[modName]))
+    end)
+
+    return row
+end
+
+-- ================== 컬럼 ==================
+
+local function setCatState(name, open)
+    local chev = catChevrons[name]
+    local row = catRows[name]
+    if chev then
+        chev.Text = open and "▾" or "›"
+    end
+    if row then
+        row.BackgroundTransparency = open and 0 or 1
+    end
+end
+
+local function closeColumn(name)
+    local data = colData[name]
+    if data then
+        for _, it in ipairs(data.rows) do
+            unregisterRow(it.n, it.row)
+        end
+        data.frame:Destroy()
+        colData[name] = nil
+        openCols[name] = nil
+    end
+    setCatState(name, false)
+end
+
+local function buildColumnShell(title, icon, count, order)
+    local col = Instance.new("Frame")
+    col.Size = UDim2.new(0, 210, 0, 560)
+    col.BackgroundColor3 = COLOR.Background
+    col.BorderSizePixel = 0
+    col.LayoutOrder = order or 999
+    col.Parent = columnsHolder
+    addCorner(col, 8)
+
+    local hIcon = Instance.new("TextLabel")
+    hIcon.Size = UDim2.new(0, 22, 0, 36)
+    hIcon.Position = UDim2.new(0, 10, 0, 0)
+    hIcon.BackgroundTransparency = 1
+    hIcon.Text = icon or ""
+    hIcon.TextSize = 13
+    hIcon.Font = Enum.Font.Gotham
+    hIcon.TextColor3 = COLOR.TextDim
+    hIcon.Parent = col
+
+    local hName = Instance.new("TextLabel")
+    hName.Size = UDim2.new(1, -110, 0, 36)
+    hName.Position = UDim2.new(0, 34, 0, 0)
+    hName.BackgroundTransparency = 1
+    hName.Text = title
+    hName.TextColor3 = COLOR.Text
+    hName.Font = Enum.Font.GothamBold
+    hName.TextSize = 13
+    hName.TextXAlignment = Enum.TextXAlignment.Left
+    hName.Parent = col
+
+    local hCount = Instance.new("TextLabel")
+    hCount.Size = UDim2.new(0, 30, 0, 36)
+    hCount.Position = UDim2.new(1, -86, 0, 0)
+    hCount.BackgroundTransparency = 1
+    hCount.Text = tostring(count)
+    hCount.TextColor3 = COLOR.TextDim
+    hCount.Font = Enum.Font.Gotham
+    hCount.TextSize = 12
+    hCount.TextXAlignment = Enum.TextXAlignment.Right
+    hCount.Parent = col
+
+    return col, hCount
+end
+
+local function makeColScroll(col)
+    local divider = Instance.new("Frame")
+    divider.Size = UDim2.new(1, 0, 0, 1)
+    divider.Position = UDim2.new(0, 0, 0, 36)
+    divider.BackgroundColor3 = Color3.fromRGB(24,24,28)
+    divider.BorderSizePixel = 0
+    divider.Parent = col
+
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Size = UDim2.new(1, -12, 1, -48)
+    scroll.Position = UDim2.new(0, 6, 0, 42)
+    scroll.BackgroundTransparency = 1
+    scroll.BorderSizePixel = 0
+    scroll.ScrollBarThickness = 2
+    scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    scroll.Parent = col
+
+    local scrollLayout = Instance.new("UIListLayout")
+    scrollLayout.Padding = UDim.new(0, 3)
+    scrollLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    scrollLayout.Parent = scroll
+
+    return scroll
+end
+
+local function createColumn(cat)
+    closeColumn(cat.name)
+
+    local col = buildColumnShell(cat.name, cat.icon, #cat.modules, cat.order)
+
+    local foldBtn = Instance.new("TextButton")
+    foldBtn.Size = UDim2.new(0, 20, 0, 36)
+    foldBtn.Position = UDim2.new(1, -52, 0, 0)
+    foldBtn.BackgroundTransparency = 1
+    foldBtn.Text = "^"
+    foldBtn.TextColor3 = COLOR.TextDim
+    foldBtn.Font = Enum.Font.GothamBold
+    foldBtn.TextSize = 12
+    foldBtn.Parent = col
+
+    local xBtn = Instance.new("TextButton")
+    xBtn.Size = UDim2.new(0, 20, 0, 36)
+    xBtn.Position = UDim2.new(1, -26, 0, 0)
+    xBtn.BackgroundTransparency = 1
+    xBtn.Text = "×"
+    xBtn.TextColor3 = COLOR.TextDim
+    xBtn.Font = Enum.Font.GothamBold
+    xBtn.TextSize = 13
+    xBtn.Parent = col
+
+    local scroll = makeColScroll(col)
+
+    local rows = {}
+    for idx, modName in ipairs(cat.modules) do
+        if states[modName] == nil then
+            states[modName] = false
+        end
+        local row = makeModuleRow(scroll, modName, true)
+        row.LayoutOrder = idx
+        table.insert(rows, {n = modName, row = row})
+    end
+
+    colData[cat.name] = {frame = col, rows = rows, scroll = scroll}
+    openCols[cat.name] = col
+
+    local function setFold(folded)
+        catFolded[cat.name] = folded
+        if folded then
+            col.Size = UDim2.new(0, 210, 0, 36)
+            scroll.Visible = false
+            foldBtn.Text = "v"
+        else
+            col.Size = UDim2.new(0, 210, 0, 560)
+            scroll.Visible = true
+            foldBtn.Text = "^"
+        end
+    end
+
+    foldBtn.MouseButton1Click:Connect(function()
+        setFold(not catFolded[cat.name])
+    end)
+
+    xBtn.MouseButton1Click:Connect(function()
+        closeColumn(cat.name)
+    end)
+
+    if catFolded[cat.name] then
+        setFold(true)
+    end
+
+    setCatState(cat.name, true)
+    return col
+end
+
+local function toggleCategory(cat)
+    if openCols[cat.name] then
+        closeColumn(cat.name)
+    else
+        local col = createColumn(cat)
+        if searchBox.Text ~= "" then
+            col.Visible = false
+        end
+    end
+end
+
+-- ================== 사이드바 목록 ==================
+
+local openProfileWindow = function() end
+
+local orderCounter = 0
+local function addOrdered(obj)
+    orderCounter = orderCounter + 1
+    obj.LayoutOrder = orderCounter
+end
+
+local function makeSectionLabel(text)
+    local l = Instance.new("TextLabel")
+    l.Size = UDim2.new(1, -16, 0, 18)
+    l.BackgroundTransparency = 1
+    l.Text = text
+    l.TextColor3 = COLOR.TextDim
+    l.Font = Enum.Font.Gotham
+    l.TextSize = 10
+    l.TextXAlignment = Enum.TextXAlignment.Left
+    l.Parent = listFrame
+    addOrdered(l)
+end
+
+local function makeListRow(icon, text, clickable, onClick)
+    local row = Instance.new("TextButton")
+    row.Size = UDim2.new(1, -8, 0, 30)
+    row.BackgroundTransparency = 1
+    row.BorderSizePixel = 0
+    row.Text = ""
+    row.AutoButtonColor = false
+    row.Parent = listFrame
+    addCorner(row, 5)
+
+    local ic = Instance.new("TextLabel")
+    ic.Size = UDim2.new(0, 24, 1, 0)
+    ic.Position = UDim2.new(0, 10, 0, 0)
+    ic.BackgroundTransparency = 1
+    ic.Text = icon
+    ic.TextSize = 13
+    ic.Font = Enum.Font.Gotham
+    ic.TextColor3 = COLOR.TextDim
+    ic.Parent = row
+
+    local lb = Instance.new("TextLabel")
+    lb.Size = UDim2.new(1, -60, 1, 0)
+    lb.Position = UDim2.new(0, 38, 0, 0)
+    lb.BackgroundTransparency = 1
+    lb.Text = text
+    lb.TextSize = 12
+    lb.Font = Enum.Font.Gotham
+    lb.TextColor3 = clickable and COLOR.Text or COLOR.TextDim
+    lb.TextXAlignment = Enum.TextXAlignment.Left
+    lb.Parent = row
+
+    local chev = Instance.new("TextLabel")
+    chev.Size = UDim2.new(0, 20, 1, 0)
+    chev.Position = UDim2.new(1, -26, 0, 0)
+    chev.BackgroundTransparency = 1
+    chev.Text = "›"
+    chev.TextSize = 13
+    chev.Font = Enum.Font.Gotham
+    chev.TextColor3 = COLOR.TextDim
+    chev.Parent = row
+
+    addOrdered(row)
+
+    if clickable and onClick then
+        row.MouseButton1Click:Connect(onClick)
+    end
+
+    return row, chev
+end
+
+makeSectionLabel("categories")
+
+for _, cat in ipairs(CATEGORIES) do
+    local row, chev = makeListRow(cat.icon, cat.name, true, function()
+        toggleCategory(cat)
+    end)
+    catChevrons[cat.name] = chev
+    catRows[cat.name] = row
+end
+
+makeSectionLabel("lists")
+
+makeListRow("▢", "profiles", true, function()
+    openProfileWindow()
+end)
+
+-- ================== 검색 ==================
+
+local function ensureSearchColumn()
+    if searchBuilt then return end
+    searchBuilt = true
+
+    searchColumn, searchCountLabel = buildColumnShell("search", "", 0, 999)
+
+    local xBtn = Instance.new("TextButton")
+    xBtn.Size = UDim2.new(0, 20, 0, 36)
+    xBtn.Position = UDim2.new(1, -26, 0, 0)
+    xBtn.BackgroundTransparency = 1
+    xBtn.Text = "×"
+    xBtn.TextColor3 = COLOR.TextDim
+    xBtn.Font = Enum.Font.GothamBold
+    xBtn.TextSize = 13
+    xBtn.Parent = searchColumn
+
+    xBtn.MouseButton1Click:Connect(function()
+        searchBox.Text = ""
+    end)
+
+    local scroll = makeColScroll(searchColumn)
+
+    local idx = 0
+    for _, cat in ipairs(CATEGORIES) do
+        for _, modName in ipairs(cat.modules) do
+            if states[modName] == nil then
+                states[modName] = false
+            end
+            idx = idx + 1
+            local row = makeModuleRow(scroll, modName, true)
+            row.LayoutOrder = idx
+            row.Visible = false
+            searchRows[modName] = row
+        end
+    end
+
+    searchColumn.Visible = false
+end
+
+local function endSearch()
+    if searchColumn then
+        searchColumn.Visible = false
+    end
+    for _, col in pairs(openCols) do
+        col.Visible = true
+    end
+end
+
+local function updateSearch(query)
+    ensureSearchColumn()
+    for _, col in pairs(openCols) do
+        col.Visible = false
+    end
+
+    local count = 0
+    for modName, row in pairs(searchRows) do
+        local match = modName:lower():find(query, 1, true) ~= nil
+        row.Visible = match
+        if match then
+            count = count + 1
+        end
+    end
+
+    if searchCountLabel then
+        searchCountLabel.Text = tostring(count)
+    end
+    searchColumn.Visible = true
+end
+
+searchBox:GetPropertyChangedSignal("Text"):Connect(function()
+    local q = searchBox.Text:lower()
+    if q == "" then
+        endSearch()
+    else
+        updateSearch(q)
+    end
+end)
+
+-- ================== 프로필 창 ==================
+
 local profileWindow = Instance.new("Frame")
-profileWindow.Size = UDim2.new(0, 240, 0, 340)
-profileWindow.Position = UDim2.new(0, 220, 0, 0)
-profileWindow.BackgroundColor3 = THEME.Background
+profileWindow.Size = UDim2.new(0, 240, 0, 222)
+profileWindow.Position = UDim2.new(0, 263, 0.5, -280)
+profileWindow.BackgroundColor3 = COLOR.Background
 profileWindow.BorderSizePixel = 0
 profileWindow.Visible = false
-profileWindow.Parent = screenGui
-trackTheme(profileWindow, "Background")
+profileWindow.Parent = root
+addCorner(profileWindow, 8)
 
-local pwCorner = Instance.new("UICorner")
-pwCorner.CornerRadius = UDim.new(0, 8)
-pwCorner.Parent = profileWindow
+local profileTitle = Instance.new("TextLabel")
+profileTitle.Size = UDim2.new(1, -16, 0, 30)
+profileTitle.Position = UDim2.new(0, 8, 0, 4)
+profileTitle.BackgroundTransparency = 1
+profileTitle.Text = "profiles"
+profileTitle.TextColor3 = COLOR.Text
+profileTitle.Font = Enum.Font.GothamBold
+profileTitle.TextSize = 13
+profileTitle.TextXAlignment = Enum.TextXAlignment.Left
+profileTitle.Parent = profileWindow
 
-local pwStroke = Instance.new("UIStroke")
-pwStroke.Color = THEME.Divider
-pwStroke.Thickness = 1
-pwStroke.Parent = profileWindow
-trackTheme(pwStroke, "Divider", "Color")
-
-local pwTitle = Instance.new("TextLabel")
-pwTitle.Size = UDim2.new(1, -20, 0, 30)
-pwTitle.Position = UDim2.new(0, 10, 0, 6)
-pwTitle.BackgroundTransparency = 1
-pwTitle.Text = "📁 프로필 관리"
-pwTitle.TextColor3 = THEME.Text
-pwTitle.TextSize = 14
-pwTitle.Font = Enum.Font.GothamBold
-pwTitle.TextXAlignment = Enum.TextXAlignment.Left
-pwTitle.Parent = profileWindow
-trackTheme(pwTitle, "Text", "TextColor3")
-
--- 이름 입력창
 local nameBox = Instance.new("TextBox")
-nameBox.Size = UDim2.new(1, -20, 0, 28)
-nameBox.Position = UDim2.new(0, 10, 0, 40)
-nameBox.BackgroundColor3 = THEME.Section
-nameBox.PlaceholderText = "프로필 이름 입력..."
+nameBox.Size = UDim2.new(1, -16, 0, 26)
+nameBox.Position = UDim2.new(0, 8, 0, 38)
+nameBox.BackgroundColor3 = COLOR.Section
+nameBox.BorderSizePixel = 0
+nameBox.PlaceholderText = "이름 입력"
 nameBox.Text = ""
-nameBox.TextColor3 = THEME.Text
-nameBox.TextSize = 12
+nameBox.TextColor3 = COLOR.Text
+nameBox.PlaceholderColor3 = COLOR.TextDim
 nameBox.Font = Enum.Font.Gotham
+nameBox.TextSize = 12
 nameBox.ClearTextOnFocus = false
 nameBox.Parent = profileWindow
-trackTheme(nameBox, "Section")
+addCorner(nameBox, 4)
 
-local nbCorner = Instance.new("UICorner")
-nbCorner.CornerRadius = UDim.new(0, 5)
-nbCorner.Parent = nameBox
-
--- 저장 버튼
 local saveProfileBtn = Instance.new("TextButton")
-saveProfileBtn.Size = UDim2.new(1, -20, 0, 28)
-saveProfileBtn.Position = UDim2.new(0, 10, 0, 74)
-saveProfileBtn.BackgroundColor3 = THEME.Accent
-saveProfileBtn.Text = "💾  현재 상태 저장"
-saveProfileBtn.TextColor3 = Color3.new(1,1,1)
-saveProfileBtn.TextSize = 12
+saveProfileBtn.Size = UDim2.new(1, -16, 0, 26)
+saveProfileBtn.Position = UDim2.new(0, 8, 0, 70)
+saveProfileBtn.BackgroundColor3 = COLOR.ModuleOn
+saveProfileBtn.BorderSizePixel = 0
+saveProfileBtn.Text = "저장"
+saveProfileBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 saveProfileBtn.Font = Enum.Font.GothamBold
+saveProfileBtn.TextSize = 12
+saveProfileBtn.AutoButtonColor = false
 saveProfileBtn.Parent = profileWindow
-trackTheme(saveProfileBtn, "Accent")
+addCorner(saveProfileBtn, 4)
 
-local spc = Instance.new("UICorner")
-spc.CornerRadius = UDim.new(0, 5)
-spc.Parent = saveProfileBtn
-
--- 프로필 목록 (스크롤)
 local profileList = Instance.new("ScrollingFrame")
-profileList.Size = UDim2.new(1, -20, 1, -150)
-profileList.Position = UDim2.new(0, 10, 0, 110)
+profileList.Size = UDim2.new(1, -16, 0, 96)
+profileList.Position = UDim2.new(0, 8, 0, 100)
 profileList.BackgroundTransparency = 1
 profileList.BorderSizePixel = 0
 profileList.ScrollBarThickness = 2
-profileList.AutomaticCanvasSize = Enum.AutomaticSize.Y
 profileList.CanvasSize = UDim2.new(0, 0, 0, 0)
+profileList.AutomaticCanvasSize = Enum.AutomaticSize.Y
 profileList.Parent = profileWindow
 
-local plLayout = Instance.new("UIListLayout")
-plLayout.Padding = UDim.new(0, 4)
-plLayout.Parent = profileList
+local profileListLayout = Instance.new("UIListLayout")
+profileListLayout.Padding = UDim.new(0, 4)
+profileListLayout.Parent = profileList
 
--- 프로필 목록 새로 그리기
+local profileStatus = Instance.new("TextLabel")
+profileStatus.Size = UDim2.new(1, -16, 0, 16)
+profileStatus.Position = UDim2.new(0, 8, 1, -20)
+profileStatus.BackgroundTransparency = 1
+profileStatus.Text = ""
+profileStatus.TextColor3 = COLOR.TextDim
+profileStatus.Font = Enum.Font.Gotham
+profileStatus.TextSize = 11
+profileStatus.TextXAlignment = Enum.TextXAlignment.Left
+profileStatus.TextTruncate = Enum.TextTruncate.AtEnd
+profileStatus.Parent = profileWindow
+
+local pendingOverwrite = nil
+
+local function setStatus(msg, isErr)
+    profileStatus.Text = msg
+    profileStatus.TextColor3 = isErr and Color3.fromRGB(255, 90, 90) or COLOR.TextDim
+end
+
+nameBox:GetPropertyChangedSignal("Text"):Connect(function()
+    pendingOverwrite = nil
+end)
+
 local function refreshProfileList()
-	for _, child in ipairs(profileList:GetChildren()) do
-		if child:IsA("Frame") or child:IsA("TextButton") then
-			child:Destroy()
-		end
-	end
+    for _, child in ipairs(profileList:GetChildren()) do
+        if child:IsA("TextButton") or child:IsA("TextLabel") then
+            child:Destroy()
+        end
+    end
 
-	local profiles = listProfiles()
-	for i, name in ipairs(profiles) do
-		local row = Instance.new("Frame")
-		row.Size = UDim2.new(1, 0, 0, 28)
-		row.BackgroundColor3 = THEME.Section
-		row.Parent = profileList
-		trackTheme(row, "Section")
-		row.LayoutOrder = i
+    local ok, names = getProfileNames()
+    if not ok then
+        setStatus("프로필 목록 조회 실패", true)
+        return
+    end
 
-		local rc = Instance.new("UICorner")
-		rc.CornerRadius = UDim.new(0, 4)
-		rc.Parent = row
+    setStatus("", false)
 
-		local rowLabel = Instance.new("TextButton")
-		rowLabel.Size = UDim2.new(1, -30, 1, 0)
-		rowLabel.BackgroundTransparency = 1
-		rowLabel.Text = name
-		rowLabel.TextColor3 = THEME.Text
-		rowLabel.TextSize = 12
-		rowLabel.Font = Enum.Font.Gotham
-		rowLabel.TextXAlignment = Enum.TextXAlignment.Left
-		rowLabel.Parent = row
-		trackTheme(rowLabel, "Text", "TextColor3")
+    if #names == 0 then
+        local empty = Instance.new("TextLabel")
+        empty.Size = UDim2.new(1, -6, 0, 24)
+        empty.BackgroundTransparency = 1
+        empty.Text = "저장된 프로필이 없습니다"
+        empty.TextColor3 = COLOR.TextDim
+        empty.Font = Enum.Font.Gotham
+        empty.TextSize = 11
+        empty.Parent = profileList
+        return
+    end
 
-		rowLabel.MouseButton1Click:Connect(function()
-			if loadProfile(name) then
-				print("[HARUMAVAPE] 프로필 로드: " .. name)
-			end
-		end)
+    for _, name in ipairs(names) do
+        local row = Instance.new("TextButton")
+        row.Size = UDim2.new(1, -6, 0, 24)
+        row.BackgroundColor3 = COLOR.Section
+        row.BorderSizePixel = 0
+        row.Text = ""
+        row.AutoButtonColor = false
+        row.Parent = profileList
+        addCorner(row, 4)
 
-		local delBtn = Instance.new("TextButton")
-		delBtn.Size = UDim2.new(0, 24, 1, 0)
-		delBtn.Position = UDim2.new(1, -26, 0, 0)
-		delBtn.BackgroundTransparency = 1
-		delBtn.Text = "🗑"
-		delBtn.TextColor3 = Color3.fromRGB(220, 90, 90)
-		delBtn.TextSize = 12
-		delBtn.Parent = row
-		delBtn.MouseButton1Click:Connect(function()
-			deleteProfile(name)
-			refreshProfileList()
-			print("[HARUMAVAPE] 프로필 삭제: " .. name)
-		end)
-	end
+        local rowLabel = Instance.new("TextLabel")
+        rowLabel.Size = UDim2.new(1, -50, 1, 0)
+        rowLabel.Position = UDim2.new(0, 8, 0, 0)
+        rowLabel.BackgroundTransparency = 1
+        rowLabel.Text = name
+        rowLabel.TextColor3 = COLOR.Text
+        rowLabel.Font = Enum.Font.Gotham
+        rowLabel.TextSize = 12
+        rowLabel.TextXAlignment = Enum.TextXAlignment.Left
+        rowLabel.Parent = row
+
+        local delBtn = Instance.new("TextButton")
+        delBtn.Size = UDim2.new(0, 36, 1, 0)
+        delBtn.Position = UDim2.new(1, -40, 0, 0)
+        delBtn.BackgroundTransparency = 1
+        delBtn.Text = "삭제"
+        delBtn.TextColor3 = Color3.fromRGB(255, 90, 90)
+        delBtn.Font = Enum.Font.Gotham
+        delBtn.TextSize = 11
+        delBtn.Parent = row
+
+        row.MouseButton1Click:Connect(function()
+            local lok, lerr = loadProfile(name)
+            if lok then
+                refreshModuleButtons()
+                autoSave()
+                setStatus("불러옴: " .. name, false)
+            else
+                setStatus("불러오기 실패: " .. tostring(lerr), true)
+            end
+        end)
+
+        delBtn.MouseButton1Click:Connect(function()
+            local dok, derr = deleteProfile(name)
+            if dok then
+                setStatus("삭제됨: " .. name, false)
+            else
+                setStatus("삭제 실패: " .. tostring(derr), true)
+            end
+            refreshProfileList()
+        end)
+    end
 end
 
--- 저장 버튼 클릭
+openProfileWindow = function()
+    profileWindow.Visible = not profileWindow.Visible
+    if profileWindow.Visible then
+        pendingOverwrite = nil
+        refreshProfileList()
+        if not fsOK then
+            setStatus("파일 시스템 사용 불가 - 저장 기능 없음", true)
+        end
+    end
+end
+
 saveProfileBtn.MouseButton1Click:Connect(function()
-	local name = nameBox.Text
-	if name == "" then
-		print("[HARUMAVAPE] 프로필 이름을 입력해")
-		return
-	end
-	saveProfile(name)
-	refreshProfileList()
-	nameBox.Text = ""
-	print("[HARUMAVAPE] 프로필 저장: " .. name)
+    if not fsOK then
+        setStatus("파일 시스템 사용 불가 - 저장 불가", true)
+        return
+    end
+    local name = sanitizeName(nameBox.Text)
+    if not name then
+        setStatus("이름을 입력하세요 (특수문자 불가)", true)
+        return
+    end
+    local existed = false
+    pcall(function()
+        existed = isfile("harumavape/profiles/" .. name .. ".json")
+    end)
+    if existed and pendingOverwrite ~= name then
+        pendingOverwrite = name
+        setStatus("같은 이름이 있음 - 한 번 더 누르면 덮어씀", true)
+        return
+    end
+    local ok, err = saveProfile(name)
+    pendingOverwrite = nil
+    if ok then
+        nameBox.Text = ""
+        refreshProfileList()
+        setStatus(existed and ("덮어씀: " .. name) or ("저장됨: " .. name), false)
+    else
+        setStatus("저장 실패: " .. tostring(err), true)
+    end
 end)
 
+-- ================== 사이드바 접기 ==================
 
--- ═══════════════════════════════════
--- 카테고리 버튼 생성 + 클릭 연결
--- ═══════════════════════════════════
-local function toggleCategory(catData)
-	if openColumns[catData.name] then
-		openColumns[catData.name]:Destroy()
-		openColumns[catData.name] = nil
-		return
-	end
-
-	closeAllColumns()
-
-	local col = createColumn(catData, 0)
-	openColumns[catData.name] = col
-end
-
-for i, catData in ipairs(DATA) do
-	local btn = createCategory(catData, i)
-	btn.MouseButton1Click:Connect(function()
-		toggleCategory(catData)
-	end)
-end
-
--- MISC 라벨
-local miscLabel = Instance.new("TextLabel")
-miscLabel.Size = UDim2.new(1, 0, 0, 20)
-miscLabel.BackgroundTransparency = 1
-miscLabel.Text = "MISC"
-miscLabel.TextColor3 = THEME.TextDim
-miscLabel.TextSize = 10
-miscLabel.Font = Enum.Font.GothamBold
-miscLabel.TextXAlignment = Enum.TextXAlignment.Left
-miscLabel.LayoutOrder = 50
-miscLabel.Parent = listFrame
-trackTheme(miscLabel, "TextDim", "TextColor3")
-
--- MISC 카테고리 (Friends, Profiles, Targets)
-for i, name in ipairs(MISC) do
-	local data = {name = name, icon = "·", modules = {}}
-	local btn = createCategory(data, 50 + i)
-
-	btn.MouseButton1Click:Connect(function()
-		if name == "Profiles" then
-			themeWindow.Visible = false
-			profileWindow.Visible = not profileWindow.Visible
-			if profileWindow.Visible then
-				refreshProfileList()
-			end
-		else
-			print("[HARUMAVAPE] " .. name .. " 클릭")
-		end
-	end)
-
-	if name == "Profiles" then
-		local badge = Instance.new("TextLabel")
-		badge.Size = UDim2.new(0, 46, 0, 16)
-		badge.Position = UDim2.new(1, -58, 0.5, -8)
-		badge.BackgroundColor3 = Color3.fromRGB(40, 40, 46)
-		badge.Text = "default"
-		badge.TextColor3 = THEME.TextDim
-		badge.TextSize = 9
-		badge.Font = Enum.Font.Gotham
-		badge.Parent = btn
-
-		local bCorner = Instance.new("UICorner")
-		bCorner.CornerRadius = UDim.new(0, 4)
-		bCorner.Parent = badge
-	end
-end
-
--- ⚙ 버튼 → 테마 창 토글
-settingsBtn.MouseButton1Click:Connect(function()
-	profileWindow.Visible = false
-	themeWindow.Visible = not themeWindow.Visible
+local expanded = true
+collapseBtn.MouseButton1Click:Connect(function()
+    expanded = not expanded
+    listFrame.Visible = expanded
+    settingsFrame.Visible = expanded
+    searchBox.Visible = expanded
+    if expanded then
+        mainFrame.Size = UDim2.new(0, 230, 0, 560)
+        collapseBtn.Text = "^"
+    else
+        mainFrame.Size = UDim2.new(0, 230, 0, 44)
+        collapseBtn.Text = "v"
+    end
 end)
 
--- ═══════════════════════════════════
--- 우측 Shift로 메뉴 토글
--- ═══════════════════════════════════
-UserInputService.InputBegan:Connect(function(input, gp)
-	if gp then return end
-	if input.KeyCode == Enum.KeyCode.RightShift then
-		local vis = not mainFrame.Visible
-		mainFrame.Visible = vis
-		columnsHolder.Visible = vis
-		if not vis then
-			themeWindow.Visible = false
-			profileWindow.Visible = false
-		end
-	end
-end)
+-- ================== 드래그 (AbsolutePosition 기반, 전체 창 경계 제한) ==================
 
--- ═══════════════════════════════════
--- 드래그
--- ═══════════════════════════════════
 local dragging = false
-local dragStart, startPos
+local dragStart = nil
+local startAbs = nil
 
-mainFrame.InputBegan:Connect(function(input)
-	if input.UserInputType == Enum.UserInputType.MouseButton1 then
-		dragging = true
-		dragStart = input.Position
-		startPos = mainFrame.Position
-	end
+logo.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startAbs = mainFrame.AbsolutePosition
+    end
 end)
 
-UserInputService.InputChanged:Connect(function(input)
-	if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
-		local delta = input.Position - dragStart
-		mainFrame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
-		local baseX = mainFrame.Position.X.Offset
-		local baseY = mainFrame.Position.Y.Offset
-		columnsHolder.Position = UDim2.new(0, baseX + 215, 0, baseY)
-		themeWindow.Position = UDim2.new(0, baseX + 220, 0, baseY)
-		profileWindow.Position = UDim2.new(0, baseX + 220, 0, baseY)
-	end
+bind(UserInputService.InputEnded, function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = false
+    end
 end)
 
-UserInputService.InputEnded:Connect(function()
-	dragging = false
+bind(UserInputService.InputChanged, function(input)
+    if dragging and dragStart and startAbs and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local s = currentScale
+        local cam = workspace.CurrentCamera
+        local vw = (cam and cam.ViewportSize.X) or 1920
+        local vh = (cam and cam.ViewportSize.Y) or 1080
+
+        local newX = startAbs.X + (input.Position.X - dragStart.X)
+        local newY = startAbs.Y + (input.Position.Y - dragStart.Y)
+
+        -- 사이드바 + 열린 컬럼 + 프로필 창까지 합친 전체 크기
+        local logicalW = 230
+        local logicalH = expanded and 560 or 44
+
+        local colsW = colsLayout.AbsoluteContentSize.X
+        if colsW > 0 then
+            logicalW = math.max(logicalW, 238 + colsW)
+            logicalH = math.max(logicalH, 560)
+        end
+        if profileWindow.Visible then
+            logicalW = math.max(logicalW, 248 + 240)
+            logicalH = math.max(logicalH, 222)
+        end
+
+        newX = math.clamp(newX, 0, math.max(0, vw - logicalW * s))
+        newY = math.clamp(newY, 0, math.max(0, vh - logicalH * s))
+
+        local mx = newX / s
+        local my = newY / s
+
+        mainFrame.Position = UDim2.new(0, mx, 0, my)
+        columnsHolder.Position = UDim2.new(0, mx + 238, 0, my)
+        profileWindow.Position = UDim2.new(0, mx + 248, 0, my)
+    end
 end)
 
--- 시작 시 저장된 색 적용
-refreshAllColors()
+-- ================== 키 입력 (토글 + 리바인드, Escape 취소) ==================
 
-print("[HARUMAVAPE] 로드 완료. 우측 Shift로 토글")
+bind(UserInputService.InputBegan, function(input, gameProcessed)
+    if rebinding then
+        if input.UserInputType == Enum.UserInputType.Keyboard then
+            -- 채팅창 등 텍스트 입력 중에는 등록 안 함
+            if UserInputService:GetFocusedTextBox() then
+                return
+            end
+            if input.KeyCode == Enum.KeyCode.Escape then
+                rebinding = false
+                rshiftBadge.Text = toggleKey.Name:lower()
+            else
+                toggleKey = input.KeyCode
+                rshiftBadge.Text = toggleKey.Name:lower()
+                rebinding = false
+            end
+        end
+        return
+    end
+    if gameProcessed then
+        return
+    end
+    if input.KeyCode == toggleKey then
+        local vis = not mainFrame.Visible
+        mainFrame.Visible = vis
+        columnsHolder.Visible = vis
+        if not vis then
+            profileWindow.Visible = false
+        end
+    end
+end)
+
+-- ================== 정리 ==================
+
+gui.Destroying:Connect(function()
+    if cameraConn then
+        pcall(function()
+            cameraConn:Disconnect()
+        end)
+        cameraConn = nil
+    end
+    for _, c in ipairs(conns) do
+        pcall(function()
+            c:Disconnect()
+        end)
+    end
+    table.clear(conns)
+end)
+
+-- ================== 시작 ==================
+
+if ensureFolders() then
+    autoLoad()
+else
+    warn("[HARUMAVAPE] 폴더 생성 실패 - config 저장 기능 비활성화")
+end
+
+applyScale(autoScaleValue())
+watchCamera()
+
+print("[HARUMAVAPE] " .. VERSION .. " 로드 완료! " .. toggleKey.Name .. " 키로 UI 켜기/끄기" .. (fsOK and "" or " (파일 시스템 없음 - 저장 기능 비활성)"))
