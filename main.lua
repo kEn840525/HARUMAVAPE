@@ -1418,6 +1418,44 @@ local function addKeybind(par, y, sp, o)
   end)
   return 30
 end
+-- 직접 입력 위젯 (숫자는 자동 반올림+최소/최대 클램프, 텍스트는 공백 트림)
+local function addInput(par, y, sp, o)
+  T(par, sp.name, 12, y + 15, 12, C.Text)
+  local cur = tostring(o[sp.id] == nil and "" or o[sp.id])
+  local box = new("TextBox", {
+    BackgroundColor3 = C.CatRow, BorderSizePixel = 0, ClearTextOnFocus = false,
+    Text = cur, PlaceholderText = tostring(sp.default or ""),
+    PlaceholderColor3 = C.Faint, FontFace = FM, TextSize = 12, TextColor3 = C.White,
+    TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Center,
+    Position = UDim2.new(0, 162, 0, y + 3), Size = UDim2.new(0, 74, 0, 24),
+  }, par)
+  round(box, 6)
+  box.FocusLost:Connect(function()
+    local v = box.Text
+    if sp.num then
+      local n = tonumber(v)
+      if not n then
+        box.Text = tostring(o[sp.id] == nil and "" or o[sp.id])
+        return
+      end
+      n = math.floor(n + 0.5)
+      if sp.min then n = math.max(sp.min, n) end
+      if sp.max then n = math.min(sp.max, n) end
+      o[sp.id] = n
+      box.Text = tostring(n)
+    else
+      local t = tostring(v):gsub("^%s+", ""):gsub("%s+$", "")
+      if #t == 0 then
+        box.Text = tostring(o[sp.id] == nil and "" or o[sp.id])
+        return
+      end
+      o[sp.id] = t
+      box.Text = t
+    end
+    autoSave()
+  end)
+  return 30
+end
 
 function App.openSettings(cat, name)
   closeSettings()
@@ -1468,8 +1506,10 @@ function App.openSettings(cat, name)
           function(v) o[sp.id] = v; autoSave() end)
       elseif sp.type == "drop" then
         y = y + addDrop(setPanel, y, sp, o)
-      elseif sp.type == "key" then
+          elseif sp.type == "key" then
         y = y + addKeybind(setPanel, y, sp, o)
+      elseif sp.type == "input" then
+        y = y + addInput(setPanel, y, sp, o)
       else
         y = y + addToggle(setPanel, y, sp, o)
       end
