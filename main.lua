@@ -4,7 +4,7 @@ local VERSION = "v4.6"
 local FOLDER = "harumavape"
 local MARK = "--HARUMAVAPE_CACHE_MARK"
 local LOADER_URL = "https://raw.githubusercontent.com/kEn840525/HARUMAVAPE/main/loader.lua"
-local MODULE_URL = "https://raw.githubusercontent.com/kEn840525/HARUMAVAPE/main/harumavape/modules/"
+local MODULE_URL = "https://raw.githubusercontent.com/kEn840525/HARUMAVAPE/main/modules/"
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
