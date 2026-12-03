@@ -39,7 +39,7 @@ pcall(function()
     end
 end)
 
-local main = httpGet(URL .. FOLDER .. "/main.lua")
+local main = httpGet(URL .. "main.lua")
 
 if main and not isValidMain(main) then
     log("다운로드 결과가 비정상함 (404 페이지 추정) - 캐시 폴백 시도")
